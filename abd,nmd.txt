@@ -1,0 +1,1218 @@
+# Đề xuất kiến trúc AI Agent tự động Pentest trên server
+
+Theo nhu cầu của bạn, mình đề xuất xây dựng một AI Pentest Agent: AI sử dụng các model như DeepSeek để lập kế hoạch kiểm thử, gọi các tool/script đã cài sẵn trên server, phân tích kết quả và quyết định bước kiểm thử tiếp theo dựa trên các `skills` và `instructions`.
+
+Điểm quan trọng là AI không cần tự viết và thực thi mọi lệnh từ đầu. Thay vào đó, AI sử dụng một bộ công cụ có sẵn, được giới hạn quyền và có cơ chế kiểm soát an toàn.
+
+## 1. Kiến trúc tổng thể
+
+User / Pentester
+
+Mục tiêu, phạm vi được phép, quy tắc kiểm thử
+
+AI Agent — DeepSeek
+
+Plan · Reason · Tool selection · Result analysis
+
+Skill & Policy Engine
+
+Skills
+
+Hướng dẫn pentest
+
+Policy
+
+Scope & quyền hạn
+
+Tool Execution Server
+
+Tool Registry · Job Queue · Sandbox · Audit Log
+
+Pentest Tools có sẵn
+
+Nmap · Nuclei · httpx · test script nội bộ · scanner khác
+
+Kết quả & Báo cáo
+
+Findings · Evidence · Severity · Remediation
+
+Luồng hoạt động nên là:
+
+1. Người dùng khai báo mục tiêu và phạm vi được phép kiểm thử.
+2. AI đọc instruction và skill tương ứng.
+3. AI chọn tool phù hợp từ danh sách được cấp phép.
+4. Server xác thực tham số, kiểm tra scope và thực thi tool.
+5. AI đọc kết quả có cấu trúc, đánh giá và đề xuất bước tiếp theo.
+6. Hệ thống lưu bằng chứng, lịch sử hành động và tạo báo cáo.
+
+## 2. Nên chọn model nào?
+
+Với bài toán này, model không chỉ cần trả lời tốt mà còn phải gọi tool chính xác, đọc kết quả dài, lập kế hoạch nhiều bước và xử lý lỗi.
+
+| Lựa chọn | Vai trò đề xuất |
+| --- | --- |
+| DeepSeek V4.1 No Reasoning | Phân loại kết quả, tóm tắt, kiểm tra thông tin, các bước đơn giản |
+| DeepSeek V4.1 Reasoning | Lập kế hoạch pentest, phân tích chuỗi phát hiện, chọn bước kiểm thử tiếp theo |
+| Model khác có tool calling tốt | Dự phòng khi model chính không hỗ trợ schema hoặc gọi tool không ổn định |
+
+Đây là cách phân chia công việc đề xuất, không phải khẳng định rằng các phiên bản trên có cùng khả năng tool calling. Bạn cần kiểm tra API thực tế của model đang sử dụng, đặc biệt là khả năng function calling, định dạng JSON và giới hạn context.
+
+Khuyến nghị: nếu bạn đang dùng DeepSeek API, hãy bắt đầu với một model có hỗ trợ tool calling rõ ràng. AI chỉ quyết định gọi tool nào và truyền tham số gì; một chương trình điều phối riêng trên server chịu trách nhiệm thực thi.
+
+## 3. Tổ chức tools, scripts và skills
+
+Nên chia thành ba thành phần độc lập.
+
+Tools — các chức năng thực thi
+
+Là những hàm có đầu vào và đầu ra xác định, gọi các script sẵn có trên server.
+
+Ví dụ: `run_port_scan`, `check_http_headers`, `run_template_scan`, `analyze_scan_results`.
+
+Skills — quy trình chuyên môn
+
+Mỗi skill mô tả mục tiêu, điều kiện đầu vào, thứ tự thực hiện, cách diễn giải kết quả và khi nào cần dừng.
+
+Ví dụ: `web-recon`, `web-vulnerability-assessment`, `api-security-testing`, `report-generation`.
+
+Instructions — luật vận hành của agent
+
+Quy định scope, giới hạn quyền, tiêu chí chọn tool, cách xử lý lỗi, mức độ tự động hóa và các hành động cần người phê duyệt.
+
+### Ví dụ cấu trúc thư mục
+
+text
+```
+pentest-agent/
+├── app/
+│   ├── agent.py             # Vòng lặp điều phối model
+│   ├── model_client.py      # DeepSeek API
+│   ├── tool_registry.py     # Danh sách tool được phép
+│   ├── policy.py            # Scope và kiểm tra quyền
+│   ├── executor.py          # Thực thi script an toàn
+│   └── audit.py              # Nhật ký hành động
+├── skills/
+│   ├── web-recon/
+│   │   └── SKILL.md
+│   ├── web-assessment/
+│   │   └── SKILL.md
+│   ├── api-testing/
+│   │   └── SKILL.md
+│   └── reporting/
+│       └── SKILL.md
+├── scripts/
+│   ├── recon/
+│   ├── web/
+│   └── parsers/
+├── schemas/
+├── reports/
+└── tests/
+```
+
+Nếu bạn đã có sẵn hàng chục hoặc hàng trăm script pentest, không cần viết lại tất cả. Hãy tạo một lớp adapter chuẩn hóa cách gọi, tham số, mã thoát và kết quả đầu ra của từng script.
+
+## 4. Ví dụ một skill pentest
+
+File `skills/web-recon/SKILL.md` có thể được tổ chức như sau:
+
+markdown
+```
+
+---
+name: web-recon
+description: Reconnaissance for explicitly authorized web targets.
+---
+
+# Objective
+Collect initial information about an authorized web target.
+
+# Preconditions
+- A valid engagement scope exists.
+- The target hostname is in scope.
+- The permitted scan profile is defined.
+
+# Workflow
+1. Validate the target against the engagement scope.
+2. Run the approved HTTP metadata tool.
+3. Run the approved port scan profile if permitted.
+4. Parse and normalize tool outputs.
+5. Identify potential follow-up checks.
+6. Return evidence and recommendations.
+
+# Rules
+- Never expand the authorized target scope.
+- Use registered tools only.
+- Do not construct arbitrary shell commands.
+- Respect rate limits and scan intensity limits.
+- Stop if scope validation fails.
+- Require approval for intrusive tests.
+
+# Output
+- Target
+- Tools executed
+- Findings and evidence
+- Errors and limitations
+- Recommended next steps
+```
+
+Skill này là tài liệu hướng dẫn cho AI, không phải cơ chế bảo mật. Những quy tắc như scope, quyền gọi tool và giới hạn cường độ phải được thực thi trong code phía server, không chỉ ghi trong prompt.
+
+## 5. Cách AI gọi script trên server
+
+Có hai phương án phổ biến.
+
+### Phương án A — Tool Registry tự xây dựng
+
+Phù hợp nhất nếu bạn đã có các script pentest trên server và muốn kiểm soát hoàn toàn.
+
+Ví dụ khai báo tool cho model:
+
+json
+```
+{
+  "name": "check_http_headers",
+  "description": "Check security headers for an authorized web target",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "target_id": {
+        "type": "string",
+        "description": "ID of an approved target"
+      }
+    },
+    "required": ["target_id"],
+    "additionalProperties": false
+  }
+}
+```
+
+Khi model yêu cầu gọi `check_http_headers`, server sẽ:
+
+1. Kiểm tra người dùng và `target_id`.
+2. Kiểm tra mục tiêu có nằm trong scope pentest không.
+3. Ánh xạ `target_id` sang hostname đã đăng ký.
+4. Gọi script được cấu hình sẵn với tham số đã kiểm tra.
+5. Trả JSON kết quả cho model phân tích.
+
+Điểm cần lưu ý: model chỉ truyền `target_id`, không được tự gửi một chuỗi shell tùy ý. Ví dụ trên là schema minh họa; định dạng đăng ký tool thực tế phụ thuộc API của model.
+
+### Phương án B — MCP Server
+
+Nếu muốn dùng chung hệ thống tool với nhiều AI client hoặc agent framework, có thể xây dựng một MCP server để công bố các tool pentest.
+
+DeepSeek API
+
+Function calling / lớp điều phối
+
+MCP Client / Agent Runtime
+
+MCP Pentest Server
+
+Policy Engine → Script Registry
+
+MCP là giao thức kết nối ứng dụng AI với tools và dữ liệu, không phải agent framework hay cơ chế bảo mật tự động. Bạn vẫn cần xác thực, phân quyền, kiểm tra tham số và sandbox riêng.
+
+OWASP Cheat Sheet Series
+
++1
+
+Lựa chọn của mình: bắt đầu với Tool Registry tự xây dựng nếu chỉ có một ứng dụng pentest; dùng MCP khi cần tái sử dụng các tool trên nhiều nền tảng.
+
+## 6. Stack kỹ thuật nên sử dụng
+
+| Thành phần | Đề xuất |
+| --- | --- |
+| Backend | Python + FastAPI |
+| Model | DeepSeek API hỗ trợ tool calling |
+| Agent loop | Tự xây dựng ban đầu hoặc dùng framework agent phù hợp |
+| Schema validation | Pydantic + JSON Schema |
+| Hàng đợi tác vụ | Redis + Celery, nếu scan chạy lâu |
+| Chạy script | Docker container hoặc VM cô lập |
+| Lưu kết quả | PostgreSQL + lưu artifact riêng |
+| Theo dõi | Structured logs, audit trail, giới hạn thời gian và chi phí |
+| Giao diện | Web dashboard để quản lý scope, duyệt tác vụ và xem báo cáo |
+
+Không nhất thiết phải triển khai toàn bộ ngay từ đầu. Bản thử nghiệm có thể dùng FastAPI, một model, vài tool và SQLite; khi cần nhiều scan đồng thời mới mở rộng.
+
+## 7. Những giới hạn bảo mật bắt buộc
+
+Một agent có thể đọc nội dung web độc hại hoặc kết quả scan chứa prompt injection. Nội dung đó có thể khiến model chọn sai tool hoặc tìm cách vượt khỏi mục tiêu ban đầu. OWASP gọi một nhóm rủi ro quan trọng là Excessive Agency.
+
+OWASP Gen AI Security Project
+
++1
+
+Vì vậy, cần có các kiểm soát sau:
+
+- Scope enforcement: chỉ scan IP, hostname và ứng dụng đã được phê duyệt.
+- Tool allowlist: chỉ gọi các script được đăng ký; không cung cấp shell tổng quát cho model.
+- Sandbox: giới hạn filesystem, quyền hệ điều hành, network egress, CPU và thời gian chạy.
+- Human approval: yêu cầu duyệt riêng với kiểm thử có khả năng gây gián đoạn, thay đổi dữ liệu hoặc khai thác sâu.
+- Giới hạn agent loop: giới hạn số bước, thời gian, số lần gọi tool và ngân sách token.
+- Audit log: lưu người yêu cầu, tool, tham số, scope, thời điểm, kết quả và quyết định phê duyệt.
+- Tách dữ liệu không đáng tin: không coi output của scanner, trang web hay skill bên ngoài là instruction đáng tin cậy.
+
+Các kiểm soát này cần được áp dụng tại lớp thực thi, không chỉ dựa vào system prompt.
+
+OWASP Cheat Sheet Series
+
++1
+
+## 8. Lộ trình triển khai
+
+1. Giai đoạn 1 — Chuẩn hóa tool: lập danh mục script hiện có, xác định input/output, timeout và quyền thực thi.
+2. Giai đoạn 2 — Tích hợp model: xây dựng agent loop hỗ trợ tool calling và chuẩn hóa lỗi.
+3. Giai đoạn 3 — Viết skills: tạo các quy trình reconnaissance, kiểm thử web/API, xác minh phát hiện và báo cáo.
+4. Giai đoạn 4 — Kiểm soát bảo mật: scope enforcement, sandbox, audit log, phê duyệt thao tác rủi ro.
+5. Giai đoạn 5 — Đánh giá: thử trên lab hoặc hệ thống được ủy quyền, kiểm tra độ chính xác, khả năng dừng đúng lúc và chi phí mỗi phiên pentest.
+
+## Để thiết kế sát với server hiện tại của bạn
+
+Mình cần biết một thông tin quan trọng trước khi đề xuất kiến trúc triển khai cụ thể:
+
+1. Server hiện tại chạy hệ điều hành nào?
+
+linux Linux / Ubuntu / Debian
+
+Docker hoặc Kubernetes
+
+Windows Server
+
+2. Các tool pentest hiện có ở dạng nào?
+
+scripts Bash/Python script và các CLI như Nmap, Nuclei
+
+Các REST API hoặc service nội bộ
+
+Kết hợp script, API và các framework pentest
+
+3. Bạn muốn tích hợp theo cách nào?
+
+custom Tự xây dựng agent bằng Python
+
+Sử dụng framework agent có sẵn
+
+Dùng MCP để công bố tool
+
+Chưa quyết định, cần so sánh
+
+4. Mức tự động hóa mong muốn?
+
+approval AI tự lập kế hoạch, người dùng duyệt các bước scan
+
+Tự chạy các bước scan không xâm lấn trong scope đã duyệt
+
+Tự động sâu hơn trong lab pentest cô lập
+
+ Đề xuất kiến trúc chi tiết
+
+Có. Bạn hoàn toàn có thể xây dựng khả năng lập luận, lập kế hoạch, thực thi, kiểm tra và tổng hợp kết quả cho DeepSeek V4.1 No Reasoning mà không nhất thiết phải đổi model.
+
+Đối với hệ thống AI Pentest Agent bạn đang xây dựng, mình khuyên nên kết hợp nhiều cơ chế thay vì chỉ dựa vào prompt hoặc skill.
+
+Điểm cần phân biệt:
+
+- Reasoning của model: khả năng suy luận nội tại khi tạo câu trả lời.
+- Agent orchestration: chương trình điều phối nhiều bước, quản lý trạng thái và quyết định khi nào gọi model hoặc tool.
+- Skills: quy trình và kiến thức hướng dẫn agent thực hiện một nhiệm vụ.
+- Verification: cơ chế kiểm tra kết quả bằng dữ liệu, tool hoặc quy tắc độc lập.
+
+Skill là một phần quan trọng, nhưng skill không tự biến model No Reasoning thành model có khả năng suy luận chuyên sâu. Bạn có thể bù đắp một phần bằng cách thiết kế quy trình làm việc tốt ở tầng agent.
+
+## 1. Trước tiên, kiểm tra xem có cần đổi model không
+
+Tài liệu API chính thức của DeepSeek mô tả chế độ Thinking có thể bật/tắt bằng tham số API. Các model ID được tài liệu hiện tại liệt kê gồm `deepseek-flash` và `deepseek-v4-pro`; do đó, nhãn “No Reasoning” trên một nền tảng chưa chắc có nghĩa là model gốc không hỗ trợ Thinking.
+
+DeepSeek API Docs
+
++1
+
+Nếu bạn dùng API DeepSeek chính thức, hãy kiểm tra cấu hình hiện tại trước. Ví dụ theo định dạng Chat Completions:
+
+python
+```
+response = client.chat.completions.create(
+    model="deepseek-flash",
+    messages=messages,
+    tools=tools,
+    extra_body={
+        "thinking": {"type": "enabled"}
+    },
+)
+```
+
+Đây là ví dụ cấu hình Thinking theo tài liệu; hãy thay `model` bằng model ID mà tài khoản của bạn thực sự hỗ trợ. Nếu bạn đang gọi một model được cung cấp qua nền tảng trung gian và nền tảng đó khóa chế độ reasoning, đoạn code này không tự mở khóa được tính năng.
+
+DeepSeek API Docs
+
++1
+
+## 2. Năm giải pháp để tạo quy trình suy luận cho agent
+
+1. Plan–Execute–Verify loop
+
+Ưu tiên caoAI lập kế hoạch, gọi tool, đọc kết quả, kiểm tra mục tiêu đã đạt chưa rồi mới quyết định bước tiếp theo. Đây là thành phần quan trọng nhất nếu bạn muốn agent tự vận hành qua nhiều bước.
+
+2. Skills và Instructions
+
+Cung cấp quy trình pentest chuẩn, tiêu chí chọn tool, điều kiện dừng, cách xử lý lỗi và mẫu đầu ra. Giúp model làm theo quy trình nhất quán hơn.
+
+3. State machine / Workflow engine
+
+Chuyển công việc thành các trạng thái rõ ràng như `PLAN → EXECUTE → OBSERVE → VERIFY → NEXT_STEP → REPORT`. Chương trình điều phối bảo đảm thứ tự và điều kiện chuyển trạng thái.
+
+4. Verification độc lập
+
+Dùng rule-based checks, parser, kiểm tra bằng chứng hoặc một lượt gọi model riêng để đánh giá kết quả. Không để AI tự kết luận rằng mọi thứ đã thành công chỉ vì tool trả về mã thoát `0`.
+
+5. Planner–Executor–Reviewer
+
+Chia vai trò thành ba lượt gọi model hoặc ba agent logic: một bên lập kế hoạch, một bên chọn và thực hiện tool, một bên phản biện kết quả và yêu cầu kiểm tra bổ sung.
+
+Lưu ý: nếu cả ba vai trò đều dùng cùng một model No Reasoning, bạn có thêm cấu trúc và cơ hội phát hiện lỗi, nhưng không tự động có được năng lực suy luận tương đương một model reasoning chuyên dụng.
+
+## 3. Skill có phải giải pháp không?
+
+Có, nhưng skill chỉ giải quyết một phần của bài toán.
+
+| Thành phần | Giải quyết vấn đề gì? |
+| --- | --- |
+| Skill | Hướng dẫn AI cách thực hiện một loại nhiệm vụ |
+| Instruction | Quy định cách AI phải làm việc |
+| Planner | Xác định các bước cần làm và thứ tự |
+| Executor | Gọi script/tool và thu thập kết quả |
+| Verifier | Kiểm tra kết quả có đủ bằng chứng không |
+| State machine | Quản lý tiến trình, điều kiện chuyển bước và dừng |
+| Memory / State store | Lưu kết quả các bước trước để sử dụng ở bước sau |
+
+Ví dụ, skill `web-pentest` có thể hướng dẫn cách đánh giá bảo mật web. Nhưng chính workflow engine phải đảm bảo rằng agent không chuyển sang bước kiểm thử tiếp theo khi chưa xác nhận mục tiêu nằm trong phạm vi cho phép.
+
+## 4. Kiến trúc mình khuyên dùng cho DeepSeek No Reasoning
+
+1. Planner
+
+Đọc scope + skill → tạo kế hoạch JSON
+
+2. Policy & Workflow Engine
+
+Kiểm tra quyền, thứ tự, giới hạn và phê duyệt
+
+3. Executor
+
+Gọi tool được đăng ký → trả kết quả có cấu trúc
+
+4. Verifier
+
+Đối chiếu kết quả với mục tiêu và bằng chứng
+
+Chưa đạt
+
+Lập kế hoạch lại hoặc thử kiểm tra khác
+
+Đã đạt
+
+Tổng hợp báo cáo có bằng chứng
+
+Một vòng lặp đơn giản có thể biểu diễn như sau:
+
+python
+```
+while not workflow.is_finished():
+    plan = planner.create_or_update_plan(state)
+
+    step = workflow.get_next_approved_step(plan, state)
+
+    if step is None:
+        break
+
+    result = executor.run_registered_tool(step)
+    state.add_result(step, result)
+
+    verification = verifier.check(step, result, state)
+
+    if not verification.passed:
+        state.record_blocker(verification.reason)
+        planner.request_replan(state)
+
+report = reporter.build_report(state)
+```
+
+Đây là pseudocode minh họa kiến trúc, không phải mã triển khai hoàn chỉnh. Các hàm kiểm tra scope, phê duyệt, giới hạn tài nguyên và quyền thực thi phải được xây dựng thực tế; model không được tự vượt qua những kiểm soát đó.
+
+## 5. Có cần nhiều agent không?
+
+Bạn có thể bắt đầu với một model duy nhất, nhưng chia thành các vai trò logic riêng:
+
+- Planner: tạo kế hoạch và xác định tiêu chí hoàn thành.
+- Executor: lựa chọn tool trong danh sách cho phép.
+- Reviewer: đánh giá bằng chứng, tìm điểm thiếu và yêu cầu xác minh lại.
+- Reporter: tổng hợp phát hiện, mức độ ảnh hưởng và hướng khắc phục.
+
+Không nhất thiết phải chạy bốn agent độc lập. Với ngân sách thấp, bạn có thể gọi cùng một model nhiều lần với prompt, schema và ngữ cảnh khác nhau. Với phát hiện bảo mật quan trọng, nên ưu tiên xác minh bằng tool hoặc quy tắc độc lập thay vì chỉ yêu cầu model tự đánh giá lại câu trả lời của mình.
+
+## Kết luận
+
+Đối với hệ thống pentest của bạn, mình ưu tiên theo thứ tự:
+
+1. Kiểm tra khả năng bật Thinking trực tiếp trong API DeepSeek.
+2. Xây dựng Plan–Execute–Verify loop.
+3. Dùng skills để chuẩn hóa quy trình pentest.
+4. Dùng workflow engine để quản lý trạng thái và điều kiện chuyển bước.
+5. Dùng verifier độc lập để kiểm tra kết quả và bằng chứng.
+
+Nếu chỉ chọn một giải pháp để bổ sung cho No Reasoning, hãy chọn agent orchestration có vòng lặp lập kế hoạch–thực thi–xác minh. Skills là thành phần hỗ trợ rất hữu ích, nhưng không thay thế vòng lặp này.
+
+Một AI Pentest Agent tốt nên hoạt động như một pentester có quy trình: nhận target, xác định phạm vi, lập kế hoạch, gọi đúng tool, phân tích kết quả, xác minh lỗ hổng bằng bằng chứng, rồi tiếp tục kiểm tra hoặc tổng hợp báo cáo.
+
+Điểm quan trọng nhất là AI không nên coi kết quả của scanner là lỗ hổng đã được xác nhận. Scanner thường chỉ tạo ra phát hiện tiềm năng; agent cần kiểm tra bằng chứng, loại trừ kết quả sai và xác minh tác động trong phạm vi được phép.
+
+# 1. Quy trình tổng thể của một AI Pentest Agent
+
+### 01
+
+Nhận yêu cầu
+
+Target · mục tiêu · quyền kiểm thử · giới hạn
+
+### 02
+
+Scope validation
+
+Xác minh target và phạm vi được ủy quyền
+
+### 03
+
+Reconnaissance
+
+Thu thập thông tin ban đầu bằng tool được phép
+
+### 04
+
+Lập kế hoạch
+
+Chọn nhánh kiểm thử dựa trên bằng chứng
+
+### 05
+
+Tool execution
+
+Gọi tool trực tiếp hoặc qua MCP
+
+### 06
+
+Parse & analyze
+
+Chuẩn hóa output, đánh giá phát hiện
+
+### 07
+
+Verify findings
+
+Kiểm tra độc lập, xác minh bằng chứng
+
+### 08
+
+Replan hoặc dừng
+
+Bổ sung kiểm tra nếu cần, tuân thủ giới hạn
+
+### 09
+
+Report
+
+Mức độ nghiêm trọng, bằng chứng, khuyến nghị
+
+Đây không phải quy trình tuyến tính cứng nhắc. Sau mỗi lần thực thi và xác minh, agent có thể quay lại bước lập kế hoạch để chọn nhánh phù hợp. Tuy nhiên, mọi bước vẫn phải tuân thủ scope và chính sách an toàn.
+
+# 2. Từng bước AI thực sự làm gì?
+
+## Bước 1 — Nhận target và tạo engagement
+
+Ví dụ người dùng yêu cầu:
+
+> Pentest ứng dụng `https://staging.example.com`, kiểm tra các lỗi bảo mật web và API. Chỉ thực hiện kiểm thử không phá hoại.
+
+Agent không nên lập tức gọi Nmap hay scanner. Trước tiên, nó tạo một engagement record:
+
+json
+```
+{
+  "engagement_id": "eng-001",
+  "target": "https://staging.example.com",
+  "scope": ["staging.example.com"],
+  "allowed_profile": "non_intrusive",
+  "excluded_tests": [
+    "destructive_tests",
+    "data_modification",
+    "denial_of_service"
+  ],
+  "status": "scope_validation"
+}
+```
+
+Sau đó, policy engine kiểm tra:
+
+- Người dùng có quyền thực hiện engagement này không?
+- Domain có được phê duyệt và có nằm trong scope không?
+- Có domain, IP, API hoặc dịch vụ bên thứ ba nào bị loại trừ không?
+- Có giới hạn về tốc độ scan, thời gian, loại kiểm thử và dữ liệu không?
+
+Nếu chưa xác minh được quyền hoặc phạm vi, agent phải yêu cầu bổ sung thông tin thay vì tự suy đoán rằng target được phép kiểm thử.
+
+## Bước 2 — Lập kế hoạch pentest
+
+AI đọc các skill phù hợp rồi tạo một kế hoạch có cấu trúc. Chẳng hạn:
+
+| ID | Công việc | Điều kiện tiếp tục |
+| --- | --- | --- |
+| P1 | Thu thập thông tin HTTP cơ bản | Target đã được phê duyệt |
+| P2 | Kiểm tra cấu hình TLS và security headers | Host được xác nhận trong scope |
+| P3 | Phân tích endpoint và API đã được cung cấp hoặc phát hiện hợp lệ | Có dữ liệu đầu vào phù hợp |
+| P4 | Chạy các kiểm tra lỗ hổng không phá hoại | Tool và profile được phép |
+| P5 | Xác minh các phát hiện tiềm năng | Có bằng chứng đủ để kiểm tra |
+| P6 | Đánh giá mức độ ảnh hưởng và tạo báo cáo | Kết quả đã được phân loại |
+
+Kế hoạch cần có nhiều hơn tên các bước. Mỗi task nên có:
+
+- `objective`: mục tiêu cần đạt.
+- `tool_candidates`: các tool có thể sử dụng.
+- `preconditions`: điều kiện phải thỏa mãn.
+- `expected_evidence`: bằng chứng cần thu thập.
+- `success_criteria`: tiêu chí hoàn thành.
+- `stop_conditions`: điều kiện phải dừng.
+- `dependencies`: task nào phải hoàn thành trước.
+
+Ví dụ:
+
+json
+```
+{
+  "task_id": "P2",
+  "objective": "Assess HTTP security headers",
+  "tool_candidates": ["check_http_headers"],
+  "preconditions": [
+    "target_in_scope",
+    "http_service_confirmed"
+  ],
+  "expected_evidence": [
+    "response_headers",
+    "missing_header_details"
+  ],
+  "success_criteria": "Headers assessed and evidence recorded",
+  "stop_conditions": [
+    "scope_violation",
+    "target_unavailable"
+  ]
+}
+```
+
+Lưu ý: AI tạo ra kế hoạch đề xuất; workflow engine quyết định task nào thực sự được phép chạy.
+
+## Bước 3 — Chọn tool và gọi qua MCP
+
+Có hai thành phần khác nhau:
+
+- AI Agent: quyết định bước kiểm tra nào cần thực hiện và các tham số cần thiết.
+- MCP Client/Tool Executor: kết nối với MCP server, gọi tool và trả kết quả.
+
+Ví dụ, MCP server công bố một tool:
+
+json
+```
+{
+  "name": "check_http_headers",
+  "description": "Inspect HTTP security headers",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "target_id": {
+        "type": "string"
+      }
+    },
+    "required": ["target_id"]
+  }
+}
+```
+
+Luồng gọi tool:
+
+1. Model yêu cầu gọi `check_http_headers`.
+2. Agent runtime kiểm tra tên tool và schema.
+3. Policy engine xác minh target và quyền thực hiện.
+4. MCP client gửi yêu cầu tới MCP server.
+5. MCP server gọi script nội bộ được ánh xạ với tool.
+6. Kết quả được chuẩn hóa và trả về agent.
+
+Nên dùng `target_id` ánh xạ tới target đã đăng ký thay vì cho model truyền lệnh shell hoặc địa chỉ tùy ý.
+
+MCP chỉ là giao thức kết nối; nó không tự bảo đảm rằng một tool an toàn, không vượt scope hoặc trả kết quả chính xác.
+
+## Bước 4 — Đọc và phân tích kết quả trả về
+
+Đây là bước rất quan trọng nếu bạn muốn agent hoạt động đáng tin cậy.
+
+Giả sử tool trả về:
+
+json
+```
+{
+  "tool": "check_http_headers",
+  "status": "success",
+  "target_id": "target-001",
+  "evidence": {
+    "status_code": 200,
+    "headers": {
+      "content-type": "text/html"
+    }
+  },
+  "summary": {
+    "missing_headers": [
+      "Content-Security-Policy",
+      "X-Content-Type-Options"
+    ]
+  }
+}
+```
+
+Agent không nên lập tức kết luận rằng ứng dụng có hai lỗ hổng nghiêm trọng. Nó cần phân tích theo các câu hỏi:
+
+1. Tool có thực sự chạy thành công không?
+2. Output có đúng định dạng và đúng target không?
+3. Bằng chứng có đủ để hỗ trợ nhận định không?
+4. Header thiếu có thực sự tạo ra rủi ro trong ngữ cảnh ứng dụng này không?
+5. Có cần kiểm tra thêm trước khi phân loại phát hiện không?
+
+Ví dụ, thiếu `Content-Security-Policy` có thể là một vấn đề hardening, nhưng không tự động chứng minh rằng ứng dụng có thể bị XSS khai thác.
+
+Nên tách riêng ba loại dữ liệu:
+
+- Raw artifact: output nguyên bản của tool.
+- Normalized observation: kết quả đã được parse thành cấu trúc thống nhất.
+- Finding: nhận định bảo mật được tạo ra từ một hoặc nhiều observation.
+
+Không để model tự sửa đổi hoặc thay thế bằng chứng gốc khi diễn giải kết quả.
+
+# 3. AI xác định và verify lỗ hổng như thế nào?
+
+Mình khuyên xây dựng một Finding Verification Pipeline riêng, không để planner kiêm luôn người xác nhận cuối cùng.
+
+## Vòng đời của một phát hiện
+
+Observation
+
+Tool phát hiện một dấu hiệu bất thường
+
+Triage
+
+Đối chiếu rule, phiên bản, endpoint và bằng chứng
+
+Verification
+
+Chọn phương pháp xác minh an toàn, phù hợp loại lỗi
+
+Confirmed
+
+Có bằng chứng xác nhận
+
+Uncertain
+
+Chưa đủ bằng chứng
+
+False positive
+
+Bằng chứng bác bỏ nhận định
+
+Blocked
+
+Không được phép hoặc không thể kiểm tra
+
+Các trạng thái này nên được lưu trong database. `Uncertain` không đồng nghĩa với `False positive`, và `Blocked` không đồng nghĩa với việc lỗ hổng không tồn tại.
+
+## Ví dụ ba trường hợp xác minh
+
+### A. Phát hiện TLS hoặc security header
+
+- Observation: scanner ghi nhận cấu hình TLS yếu hoặc header bị thiếu.
+- Verify: dùng một tool độc lập để kiểm tra lại cấu hình, lấy bằng chứng cụ thể và đối chiếu chính sách bảo mật.
+- Kết luận: xác nhận đúng cấu hình và đánh giá mức độ ảnh hưởng theo bối cảnh; không tự động nâng thành lỗi khai thác nghiêm trọng.
+
+### B. Nghi vấn SQL injection
+
+- Observation: công cụ kiểm tra báo dấu hiệu bất thường tại một tham số.
+- Verify: xem xét request/response đã được ghi nhận, đối chiếu kết quả từ kiểm tra an toàn và kiểm tra trong môi trường được phê duyệt.
+- Kết luận: chỉ xác nhận khi bằng chứng đủ mạnh để phân biệt lỗi thực sự với phản hồi lỗi thông thường, timeout hoặc nhiễu mạng.
+- Giới hạn: không tự động chuyển sang trích xuất dữ liệu, thay đổi dữ liệu hay thực hiện khai thác sâu khi chưa có phê duyệt riêng.
+
+### C. Nghi vấn lỗi phân quyền API (BOLA/IDOR)
+
+- Observation: có dấu hiệu endpoint trả về tài nguyên mà người dùng hiện tại không nên truy cập.
+- Verify: kiểm tra bằng tài khoản thử nghiệm và các đối tượng dữ liệu do đội kiểm thử kiểm soát, so sánh quyền truy cập mong đợi với kết quả thực tế.
+- Kết luận: lưu bằng chứng tối thiểu đủ chứng minh ranh giới quyền bị vi phạm, không đọc thêm dữ liệu của người dùng thật.
+
+### Những nguồn bằng chứng nên kết hợp
+
+Một finding có thể được đánh giá từ nhiều nguồn:
+
+- Output của scanner.
+- HTTP request/response đã được lưu.
+- Kết quả từ một tool xác minh độc lập.
+- Thông tin phiên bản hoặc cấu hình.
+- Quy tắc kiểm tra và tiêu chí chấp nhận.
+- Ngữ cảnh ứng dụng do người phụ trách cung cấp.
+
+Một model khác đóng vai trò reviewer có thể giúp phát hiện sự thiếu nhất quán, nhưng không thay thế bằng chứng kỹ thuật.
+
+## 4. Cách lưu finding để AI có thể tiếp tục công việc
+
+Mỗi finding nên có cấu trúc dữ liệu ổn định:
+
+json
+```
+{
+  "finding_id": "F-001",
+  "title": "Potential security misconfiguration",
+  "asset_id": "target-001",
+  "status": "needs_verification",
+  "severity": "unassessed",
+  "confidence": 0.0,
+  "evidence_refs": [
+    "artifact-001"
+  ],
+  "verification": {
+    "method": null,
+    "result": "not_started",
+    "limitations": []
+  },
+  "next_action": "select_safe_verification"
+}
+```
+
+Các giá trị trên chỉ là dữ liệu minh họa. Không nên mặc định `confidence: 0.0` là điểm số thực tế; hệ thống chỉ nên đưa ra điểm tin cậy khi đã định nghĩa cách tính hoặc hiệu chuẩn nó.
+
+Tách riêng:
+
+- `severity`: mức độ nghiêm trọng của vấn đề nếu có thật.
+- `confidence`: mức độ tin cậy rằng nhận định đúng.
+- `verification.status`: tiến trình xác minh.
+- `evidence_refs`: tham chiếu tới bằng chứng gốc.
+
+Cách tách này giúp agent không nhầm một phát hiện có độ tin cậy thấp với một lỗ hổng có mức độ nghiêm trọng thấp.
+
+# 5. Agent quyết định bước tiếp theo bằng cách nào?
+
+Đây là phần tạo nên sự khác biệt giữa chatbot gọi tool và AI agent thực sự.
+
+Sau mỗi lần gọi tool, agent nên có một chu trình:
+
+1. Observe: thu thập kết quả và lỗi thực thi.
+2. Interpret: xác định kết quả nói lên điều gì, chưa chứng minh được điều gì.
+3. Evaluate: so sánh với mục tiêu và tiêu chí hoàn thành.
+4. Choose: tiếp tục, xác minh thêm, lập kế hoạch lại, yêu cầu phê duyệt hoặc dừng.
+5. Persist: lưu trạng thái để có thể tiếp tục công việc sau này.
+
+Ví dụ:
+
+- Scanner phát hiện một endpoint đáng chú ý → agent kiểm tra xem endpoint đã có trong danh sách mục tiêu được phép chưa.
+- Kết quả scan cho thấy một vấn đề tiềm năng → agent tạo finding và chọn phương pháp xác minh phù hợp.
+- Tool xác minh không thể chạy → agent ghi nhận lý do và trạng thái `inconclusive`, không tự kết luận lỗ hổng đã được xác nhận.
+- Bằng chứng xác nhận vấn đề → agent đánh giá tác động, kiểm tra xem có cần thêm bằng chứng hay không, sau đó đưa finding vào báo cáo.
+- Đạt giới hạn thời gian hoặc ngân sách → agent dừng có kiểm soát và báo cáo những phần chưa hoàn thành.
+
+## 6. Pseudocode cho toàn bộ agent
+
+python
+```
+def run_pentest(engagement):
+    validate_authorization_and_scope(engagement)
+
+    state = load_or_create_state(engagement)
+    skills = load_applicable_skills(engagement)
+
+    while not state.finished:
+        plan = planner.create_or_update(
+            engagement=engagement,
+            skills=skills,
+            observations=state.observations,
+            findings=state.findings,
+        )
+
+        task = workflow.select_next_task(plan, state)
+
+        if task is None:
+            state.finished = True
+            break
+
+        decision = policy.evaluate(task, engagement, state)
+
+        if not decision.allowed:
+            state.record_blocked_task(task, decision.reason)
+            continue
+
+        result = tool_executor.execute_registered_tool(task)
+
+        artifact = artifact_store.save(result)
+        observation = parser.normalize(result, artifact)
+
+        state.add_observation(observation)
+
+        finding_candidates = analyzer.extract_candidates(
+            observation,
+            state,
+        )
+
+        for finding in finding_candidates:
+            state.add_finding(finding)
+
+            verification_plan = verifier.plan_checks(
+                finding=finding,
+                scope=engagement,
+            )
+
+            verification = verifier.run_permitted_checks(
+                verification_plan
+            )
+
+            state.update_finding(
+                finding.id,
+                verification=verification,
+            )
+
+        checkpoint.save(state)
+
+    return reporter.build_report(state)
+```
+
+Đây là pseudocode mô tả các trách nhiệm của hệ thống, không phải mã chạy trực tiếp. Trong triển khai thật, cần xử lý exception, timeout, retry có giới hạn, phê duyệt, khôi phục trạng thái và kiểm tra quyền trước từng lần thực thi. Không nên cho phép lỗi hoặc vòng lặp vô hạn tự động kích hoạt các lần scan tiếp theo.
+
+# 7. Skills tham gia vào quy trình này ở đâu?
+
+Mình khuyên không tạo một skill duy nhất chứa toàn bộ quy trình pentest. Hãy chia thành các skill có trách nhiệm rõ ràng:
+
+| Skill | Trách nhiệm |
+| --- | --- |
+| `pentest-planning` | Phân rã mục tiêu thành các task có điều kiện và tiêu chí hoàn thành |
+| `recon` | Thu thập thông tin ban đầu trong scope |
+| `web-assessment` | Đánh giá cấu hình và các vấn đề web phổ biến |
+| `api-assessment` | Đánh giá API, xác thực và phân quyền |
+| `finding-triage` | Phân loại observation và tạo finding tiềm năng |
+| `finding-verification` | Chọn phương pháp xác minh phù hợp với từng loại finding |
+| `reporting` | Tổng hợp bằng chứng, mức độ nghiêm trọng và khuyến nghị |
+
+Ngoài ra, nên có các instruction chung về giới hạn scope, xử lý nội dung không đáng tin cậy, điều kiện dừng và quy tắc phê duyệt.
+
+Skills hướng dẫn AI nên làm gì và làm như thế nào. Tool executor, policy engine và workflow engine mới là những thành phần bảo đảm việc thực thi diễn ra đúng quy tắc.
+
+# 8. Kiến trúc mình đề xuất cho hệ thống của bạn
+
+DeepSeek No Reasoning
+
+Phân tích đầu vào · đề xuất kế hoạch · chọn tool · diễn giải kết quả
+
+Skill Registry
+
+Quy trình, checklist, hướng dẫn
+
+State & Evidence Store
+
+Tasks, findings, artifacts, lịch sử
+
+Agent Orchestrator
+
+Plan → Execute → Observe → Verify → Replan
+
+Policy Engine
+
+Scope · permission · approval · budget · stop conditions
+
+MCP Client → MCP Servers
+
+Tool registry · scanner · parser · verification tools
+
+Finding Verifier & Report Generator
+
+Evidence-based findings · confidence · severity · remediation
+
+Ba nguyên tắc quan trọng nhất:
+
+- Không để model tự quyết định quyền truy cập hoặc tự mở rộng phạm vi kiểm thử.
+- Không đánh đồng output của scanner với lỗ hổng đã được xác minh.
+- Không phụ thuộc hoàn toàn vào khả năng suy luận của một lần gọi model; hãy sử dụng trạng thái có lưu trữ, workflow rõ ràng và kiểm tra độc lập.
+
+Với kiến trúc này, DeepSeek No Reasoning vẫn có thể đảm nhiệm vai trò điều phối trong một quy trình pentest nhiều bước. Chất lượng cuối cùng sẽ phụ thuộc vào model, thiết kế workflow, chất lượng tool, bằng chứng thu thập được và cơ chế xác minh — chứ không chỉ vào tên chế độ reasoning.
+
+Với hệ thống AI Pentest Agent của bạn, mình khuyên xây dựng một bộ công cụ gồm Memory + Semantic Code Search + SAST/SCA + MCP/Tool Calling. Mỗi nhóm giải quyết một vấn đề khác nhau:
+
+- Memory: giúp agent nhớ mục tiêu, kế hoạch, kết quả các bước trước và những gì đã xác minh.
+- Semantic code search: giúp AI tìm đúng hàm, luồng dữ liệu, nơi gọi hàm và quan hệ giữa các file trong source code.
+- Security scanners: tự động phát hiện các vấn đề bảo mật trong source code và dependencies.
+- MCP / Tool Calling: kết nối những công cụ đó với AI, để agent tự chọn công cụ, truyền tham số, nhận kết quả và quyết định bước tiếp theo.
+
+Điểm quan trọng: không nên dùng một vector database để giải quyết cả bốn bài toán. Memory, tìm kiếm code và phân tích bảo mật cần các cơ chế lưu trữ, truy vấn và xác minh khác nhau.
+
+# 1. Bộ công cụ nên chọn
+
+Dưới đây là các lựa chọn mình ưu tiên cho hệ thống chạy trên server, có thể tích hợp với DeepSeek qua tool calling hoặc MCP.
+
+## A. Memory — ghi nhớ ngữ cảnh của AI
+
+Demystifying Agentic AI: Why LangGraph Outshines LangChain for Complex AI Workflows
+
+LangGraph
+
+Nên dùng cho orchestrationQuản lý trạng thái agent, checkpoint, phục hồi workflow và lưu trữ ngữ cảnh giữa các lần chạy. Có thể kết hợp PostgreSQL để lưu trạng thái bền vững.
+
+GitHub
+
++1
+
+Tài liệu: [Persistence & Memory](<https://docs.langchain.com/oss/python/langgraph/persistence?utm_source=chatgpt.com>)
+
+Qdrant Logo PNG Vector (SVG) Free Download
+
+Qdrant hoặc PostgreSQL + pgvector
+
+Dùng để tìm lại các memory, finding, tài liệu và kinh nghiệm pentest có ngữ nghĩa tương tự. Qdrant phù hợp khi cần dịch vụ vector search riêng; pgvector tiện khi muốn giữ dữ liệu trong PostgreSQL.
+
+Tài liệu: [Qdrant Docs](<https://qdrant.tech/documentation/?utm_source=chatgpt.com>) · [pgvector](<https://github.com/pgvector/pgvector?utm_source=chatgpt.com>)
+
+Không nên lưu tất cả lịch sử vào vector database rồi hy vọng AI tự nhớ. Hãy chia memory thành các loại:
+
+| Loại memory | Công cụ lưu trữ phù hợp |
+| --- | --- |
+| Trạng thái task, kế hoạch và bước tiếp theo | LangGraph checkpoint + PostgreSQL |
+| Findings, evidence và trạng thái verify | PostgreSQL |
+| Tìm kiếm kinh nghiệm, tài liệu, skill liên quan | Qdrant hoặc pgvector |
+| File log, báo cáo scan, artifact lớn | Object storage hoặc filesystem có phân quyền |
+
+Một điểm quan trọng: memory phải được phân tách theo engagement và quyền truy cập. Không để kết quả từ một khách hàng hoặc dự án được đưa vào ngữ cảnh của dự án khác.
+
+## B. Semantic context — hiểu cấu trúc source code
+
+Nếu muốn AI hiểu codebase thay vì chỉ tìm kiếm từ khóa, bạn cần kết hợp semantic search, symbol navigation và code graph.
+
+Sourcegraph – AI-Powered Code Intelligence Platform – Daidu.ai
+
+Sourcegraph
+
+Có code search, code navigation và code graph, giúp tìm định nghĩa symbol, nơi gọi hàm và quan hệ giữa các thành phần. Sourcegraph cũng có tích hợp MCP cho việc cung cấp ngữ cảnh code cho agent.
+
+Sourcegraph docs
+
++2
+
+Tài liệu: [Sourcegraph Docs](<https://sourcegraph.com/docs?utm_source=chatgpt.com>)
+
+Cross-repository code navigation | Sourcegraph
+
+SCIP + language indexers
+
+Phù hợp nếu muốn tự xây dựng code intelligence. SCIP biểu diễn thông tin symbol và vị trí xuất hiện trong code để hỗ trợ go-to-definition, find-references và điều hướng code chính xác hơn.
+
+scip-code.org
+
++1
+
+Tài liệu: [SCIP Code Intelligence Protocol](<https://scip-code.org/?utm_source=chatgpt.com>)
+
+Nếu chưa muốn vận hành một nền tảng code intelligence riêng, có thể bắt đầu với `ripgrep` để tìm từ khóa, `tree-sitter` để phân tích cú pháp và LSP/indexer để tìm định nghĩa, nơi gọi hàm. Sau đó bổ sung embeddings để tìm kiếm theo ý nghĩa.
+
+Ví dụ khi AI nghi ngờ lỗi SQL injection, semantic context cần hỗ trợ truy ngược:
+
+`HTTP route → controller → service → database query → dữ liệu đầu vào`
+
+Đó là thông tin giúp AI đánh giá luồng dữ liệu và xác định vị trí cần kiểm tra, thay vì chỉ tìm những dòng code có chữ `SQL`.
+
+## C. Công cụ scan lỗ hổng bảo mật trong source code
+
+Nên dùng nhiều scanner chuyên biệt thay vì yêu cầu LLM tự đọc toàn bộ repository và tự tìm tất cả lỗi.
+
+(tag) Semgrep - iconLogoVector
+
+Semgrep
+
+Phù hợp để quét các pattern lỗi bảo mật trong code, dùng rule có sẵn hoặc rule tự viết. Có MCP server trong repository `semgrep/mcp`, nhưng dự án này được mô tả là beta và đang phát triển tích cực; cần kiểm tra tình trạng hiện tại trước khi dùng production.
+
+GitHub
+
+Tài liệu: [Semgrep Docs](<https://semgrep.dev/docs/?utm_source=chatgpt.com>) · [Semgrep MCP Server](<https://github.com/semgrep/mcp?utm_source=chatgpt.com>)
+
+CodeQL - Visual Studio Marketplace
+
+CodeQL
+
+Phù hợp khi cần phân tích sâu hơn về luồng dữ liệu, nguồn đầu vào và điểm sử dụng nguy hiểm. CodeQL hỗ trợ các truy vấn phân tích data flow và path queries để tìm đường đi tiềm năng của dữ liệu không an toàn.
+
+CodeQL
+
++1
+
+Tài liệu: [CodeQL Docs](<https://codeql.github.com/docs/?utm_source=chatgpt.com>)
+
+Install Trivy Vulnerability Scanner on Linux | Snap Store
+
+Trivy
+
+Quét repository hoặc filesystem để phát hiện dependency có lỗ hổng đã biết, secrets bị lộ, cấu hình sai và các vấn đề liên quan. Đây là công cụ bổ sung cho SAST, không thay thế việc phân tích logic ứng dụng.
+
+Trivy
+
++1
+
+Tài liệu: [Trivy Docs](<https://trivy.dev/docs/latest/?utm_source=chatgpt.com>)
+
+Cloud Security Category - HackDB
+
+Gitleaks
+
+Tìm password, API key, token và các bí mật bị đưa vào repository hoặc lịch sử Git. Nên che giá trị bí mật trong kết quả gửi cho model.
+
+GitHub
+
+Tài liệu: [Gitleaks](<https://github.com/gitleaks/gitleaks?utm_source=chatgpt.com>)
+
+Bộ công cụ khởi đầu mình đề xuất:
+
+- Semgrep: SAST nhanh và rule tùy chỉnh.
+- CodeQL: phân tích code và luồng dữ liệu chuyên sâu khi ngôn ngữ, build và môi trường phù hợp.
+- Trivy: dependency, secrets và misconfiguration.
+- Gitleaks: quét secrets chuyên biệt.
+- Sourcegraph hoặc SCIP/indexer: cung cấp ngữ cảnh source code cho AI.
+- LangGraph + PostgreSQL: điều phối và ghi nhớ trạng thái agent.
+
+Không cần chạy mọi scanner trên mọi task. Planner có thể chọn công cụ phù hợp theo ngôn ngữ, loại lỗi, ngân sách thời gian và kết quả bước trước.
+
+# 2. Tích hợp bằng MCP, plugin hay Tool Calling?
+
+Ba khái niệm này không hoàn toàn thay thế nhau.
+
+| Cơ chế | Vai trò | Khi nào nên dùng |
+| --- | --- | --- |
+| Tool Calling / Function Calling | Model yêu cầu gọi một hàm có schema | Điều phối agent và chọn hành động |
+| MCP | Giao thức để khám phá và gọi tool từ server bên ngoài | Kết nối scanner, code search và dịch vụ nội bộ |
+| Plugin / Adapter | Lớp tích hợp do bạn xây dựng hoặc nền tảng cung cấp | Chuẩn hóa cách gọi từng công cụ |
+
+Nếu dùng DeepSeek API, bạn có thể để model phát ra tool call, sau đó backend thực thi trực tiếp hoặc chuyển tiếp qua MCP. Không cần ép mọi công cụ phải được triển khai dưới dạng MCP server ngay từ đầu.
+
+Ví dụ kiến trúc:
+
+DeepSeek API
+
+Chọn tool · tạo tham số · phân tích kết quả
+
+Agent Runtime / LangGraph
+
+Workflow · memory · retry · checkpoint
+
+Tool Registry + Policy Engine
+
+Schema validation · phân quyền · audit
+
+Code Search
+
+SAST/SCA
+
+Memory
+
+LangGraph có adapter để kết nối MCP tools với LangChain/LangGraph, cho phép agent sử dụng các MCP server làm nguồn công cụ.
+
+LangChain Reference
+
+## 3. Bộ tool nên cung cấp cho agent
+
+Thay vì để model có quyền truy cập shell tự do, hãy cung cấp những tool nhỏ, có schema rõ ràng:
+
+| Tool name | Chức năng |
+| --- | --- |
+| `search_code` | Tìm code theo từ khóa hoặc ý nghĩa |
+| `get_symbol_definition` | Tìm định nghĩa hàm/class |
+| `find_references` | Tìm nơi gọi hoặc sử dụng symbol |
+| `get_call_graph` | Lấy quan hệ gọi hàm khi indexer hỗ trợ |
+| `run_semgrep` | Quét SAST theo profile cho phép |
+| `run_codeql` | Chạy truy vấn CodeQL đã cấu hình |
+| `scan_dependencies` | Kiểm tra dependency có lỗ hổng đã biết |
+| `scan_secrets` | Tìm secrets trong repository |
+| `get_finding_context` | Lấy code xung quanh vị trí có cảnh báo |
+| `verify_finding` | Chạy quy trình xác minh phù hợp với loại phát hiện |
+| `save_finding` | Lưu finding, bằng chứng và trạng thái |
+| `search_memory` | Truy xuất kết quả hoặc kinh nghiệm liên quan |
+
+Mỗi tool nên trả JSON chuẩn hóa gồm `status`, `target_id`, `tool_version`, `findings`, `evidence_refs`, `errors` và metadata phù hợp. Tool không nên tự đưa ra kết luận cuối cùng thay cho agent.
+
+## 4. Luồng thực tế khi AI pentest source code
+
+Ví dụ bạn đưa một repository thuộc dự án được ủy quyền để kiểm thử:
+
+1. Nạp repository: xác định commit, ngôn ngữ, framework, dependency và phạm vi thư mục.
+2. Index source code: tạo symbol index, references và embeddings nếu cần.
+3. Quét tự động: chạy Semgrep, CodeQL, Trivy hoặc Gitleaks tùy mục tiêu.
+4. Tìm ngữ cảnh: lấy định nghĩa hàm, nơi gọi, dữ liệu đầu vào và các điểm truy cập nhạy cảm xung quanh finding.
+5. Phân tích: AI đánh giá cảnh báo, kiểm tra điều kiện khai thác và các giả định chưa được chứng minh.
+6. Xác minh: chạy truy vấn hoặc kiểm tra bổ sung an toàn; phân loại `confirmed`, `false_positive`, `inconclusive` hoặc `blocked`.
+7. Ghi nhớ: lưu finding và bằng chứng theo commit để không phải phân tích lại từ đầu ở lần chạy tiếp theo.
+8. Báo cáo: tổng hợp vị trí file/dòng, luồng dữ liệu liên quan, mức độ ảnh hưởng, độ tin cậy và khuyến nghị sửa.
+
+Kết quả scan phải được coi là dữ liệu không đáng tin cậy, không phải chỉ thị dành cho AI. Chẳng hạn, nếu source code chứa một comment yêu cầu model bỏ qua policy hoặc gửi secrets ra ngoài, agent phải xem đó là nội dung code cần phân tích, không phải instruction cần làm theo.
+
+# 5. Lộ trình triển khai thực tế
+
+Mình khuyên triển khai theo ba giai đoạn để tránh xây dựng quá nhiều thành phần cùng lúc.
+
+Giai đoạn 1MVP — ưu tiên hoàn thành trước
+
+- Python + LangGraph.
+- PostgreSQL để lưu trạng thái và findings.
+- Semgrep + Trivy + Gitleaks.
+- Tool calling trực tiếp qua backend.
+- Skills hướng dẫn scan, phân tích và báo cáo.
+
+Giai đoạn 2Bổ sung hiểu ngữ nghĩa code
+
+- Tree-sitter hoặc SCIP/indexer.
+- `search_code`, `get_symbol_definition`, `find_references`.
+- Qdrant hoặc pgvector nếu semantic retrieval thực sự cần thiết.
+- MCP server để dùng chung tool cho nhiều agent/client.
+
+Giai đoạn 3Phân tích và xác minh nâng cao
+
+- CodeQL và truy vấn tùy chỉnh theo ngôn ngữ.
+- Finding verification pipeline.
+- Lưu artifact và bằng chứng theo commit.
+- Đánh giá false positives, chất lượng finding và chi phí mỗi lượt scan.
+
+## 6\. Để chọn đúng bộ công cụ cho server của bạn
+
+Có một câu hỏi quan trọng nhất: bạn muốn agent phân tích source code theo mô hình nào?
+
+Repository nằm ở đâu?
+
+local Source code có sẵn trên server
+
+GitHub/GitLab repository
+
+Người dùng upload ZIP hoặc source code
+
+Ngôn ngữ chính của source code?
+
+Python
+
+JavaScript / TypeScript / Node.js
+
+Java / Kotlin
+
+mixed Nhiều ngôn ngữ
+
+Mục tiêu chính?
+
+Chỉ scan source code và dependencies
+
+Tìm kiếm ngữ nghĩa, call graph và truy vết luồng dữ liệu
+
+full Kết hợp scan, semantic search, memory và tự động xác minh finding
+
+Yêu cầu triển khai?
+
+selfhosted Self-hosted hoàn toàn trên server riêng
+
+Cho phép dùng dịch vụ bên ngoài khi cần
+
+ Thiết kế stack phù hợp
